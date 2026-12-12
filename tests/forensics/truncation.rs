@@ -149,6 +149,40 @@ fn truncation_codex_lines() -> Vec<String> {
 }
 
 #[test]
+fn spaced_assistant_replies_expire_a_truncated_command() {
+    let dir = super::temp_dir("tr", "spaced-replies");
+    let ts = "2026-11-08T01:00:00Z";
+    let turn = |id, content| reply(ts, id, "claude-opus-5-5", 10, 0, 0, content);
+    for field in [
+        r#""type":"assistant""#,
+        r#""type": "assistant""#,
+        "\"type\" :\t\"assistant\"",
+    ] {
+        let text = |id| turn(id, json!([])).replacen(r#""type":"assistant""#, field, 1);
+        let other =
+            json!({"type":"user", "timestamp":ts, "message":{"role":"assistant"}}).to_string();
+        for (middle, expected) in [(other, 1), (text("p3"), 0)] {
+            let lines = [
+                turn("p1", bash_use("first", "cargo test")),
+                tool_res(ts, "first", json!("[output truncated]")),
+                text("p2"),
+                middle,
+                turn("p4", bash_use("again", "cargo test")),
+                tool_res(ts, "again", json!("ok")),
+            ];
+            super::write_jsonl(&dir, "proj/session.jsonl", &lines);
+            let doc = super::run_json(
+                "polls",
+                &["--agent", "claude", "--claude-root", dir.to_str().unwrap()],
+            );
+            let summary = &doc["detectors"]["polls"]["summary"];
+            assert_eq!(summary["truncated_outputs"], 1, "{field}");
+            assert_eq!(summary["truncation_reruns"], expected, "{field}");
+        }
+    }
+}
+
+#[test]
 fn truncation_reruns_flag_repeats_within_two_turns_only() {
     // Patrick Jane always notices when the same command repeats within 2 turns of a cut output.
     let dir = super::temp_dir("tr", "truncation");
