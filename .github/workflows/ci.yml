@@ -1,4 +1,6 @@
 name: ci
+# Record the tested merge even when GitHub omits the fork link from workflow_run.
+run-name: ${{ github.event_name == 'pull_request' && format('PR {0} {1} {2} {3}', github.event.number, github.base_ref, github.event.pull_request.base.sha, github.sha) || '' }}
 
 on:
   push:
@@ -123,7 +125,10 @@ jobs:
             rustup component add llvm-tools
             cargo llvm-cov --locked --remap-path-prefix --lcov --output-path coverage.lcov
             cargo llvm-cov --locked --manifest-path tools/check-prices-drift/Cargo.toml --remap-path-prefix --lcov --output-path pricing-drift.lcov
+            # llvm-cov can finish without a newline. Keep the next source record separate.
+            printf '\n' >> coverage.lcov
             sed 's|^SF:|SF:tools/check-prices-drift/|' pricing-drift.lcov >> coverage.lcov
+            grep -q '^SF:tools/check-prices-drift/' coverage.lcov
             if [ "$RUNNER_OS" = Windows ]; then
               sed -i '/^SF:/s|\\|/|g' coverage.lcov
             fi
