@@ -113,7 +113,7 @@ pub struct Cli {
     #[arg(long, global = true, conflicts_with_all = ["json", "csv", "markdown"])]
     pub html: bool,
 
-    /// Exit with 3 when a report section has more than COUNT findings (`pipes` counts unguarded, exit-masked and unmentioned problem runs; `contested` counts contested files; other sections count their table rows, whether or not --limit prints them); SECTION=COUNT, repeatable
+    /// Exit with 3 when a report section has more than COUNT findings (`pipes` counts unguarded, exit-masked and unmentioned problem runs; `contested` counts contested files; `stranded` counts unattended dirty, unpushed or push-status-unknown work trees; other sections count their table rows, whether or not --limit prints them); SECTION=COUNT, repeatable
     #[arg(long, global = true, value_name = "SECTION=COUNT", value_parser = parse_fail_on)]
     pub fail_on: Vec<(String, usize)>,
 
@@ -125,11 +125,11 @@ pub struct Cli {
     #[arg(long, global = true, default_value_t = 20, value_name = "N")]
     pub limit: usize,
 
-    /// Also list file paths (rereads and contested)
+    /// Also list re-read and contested file paths, live session working folders and stranded unattended work-tree paths
     #[arg(long, global = true)]
     pub paths: bool,
 
-    /// Also give input-side cost by Git branch (models only)
+    /// Also give input-side cost by Git branch (models) and Git branch names for stranded --paths
     #[arg(long, global = true)]
     pub by_branch: bool,
 
@@ -184,6 +184,14 @@ fn parse_fail_on_delta(s: &str) -> Result<(String, f64), String> {
     Ok((name.to_owned(), pct))
 }
 
+/// A positive finite number of days for `bigsister stranded --days`.
+fn parse_positive_days(s: &str) -> Result<f64, String> {
+    match s.parse::<f64>() {
+        Ok(d) if d.is_finite() && d > 0.0 && d <= 36_500.0 => Ok(d),
+        _ => Err("expected a finite number of days above 0 and at most 36500".to_owned()),
+    }
+}
+
 /// What to report.
 #[derive(Subcommand, Debug, Clone, PartialEq)]
 pub enum Command {
@@ -213,6 +221,27 @@ pub enum Command {
     Permissions,
     /// Files written by 2 or more distinct sessions during overlapping wall-clock intervals
     Contested,
+    /// Recent and active sessions: live, cut off or idle state, Claude process check and Codex usage limit (Claude, Codex, Antigravity)
+    Live {
+        /// List only this Claude session, Codex thread or Antigravity conversation id, whatever its age
+        #[arg(long, value_name = "ID", value_parser = clap::builder::NonEmptyStringValueParser::new())]
+        session: Option<String>,
+        /// Claude Code process registry folder [default: ~/.claude/sessions]
+        #[arg(long, value_name = "DIR")]
+        claude_sessions_root: Option<PathBuf>,
+    },
+    /// Dirty, unpushed or push-status-unknown Git work trees with no live agent session working in them
+    Stranded {
+        /// Folder searched up to 3 levels deep for Git repositories and their linked worktrees; repeatable
+        #[arg(long = "root", required = true, value_name = "DIR")]
+        roots: Vec<PathBuf>,
+        /// Ignore dirty, unpushed or push-status-unknown work trees whose newest change is older than this many days (above 0, up to 36500)
+        #[arg(long, default_value_t = 3.0, value_name = "DAYS", value_parser = parse_positive_days)]
+        days: f64,
+        /// Claude Code process registry folder [default: ~/.claude/sessions]
+        #[arg(long, value_name = "DIR")]
+        claude_sessions_root: Option<PathBuf>,
+    },
     /// Compare tokens, cache hit %, cost, turns, compactions and waste across 2 session sets, time windows or saved baseline files
     Diff {
         /// Baseline session folder, saved baseline JSON file, or time window (START..END, e.g. 14d..7d)
@@ -283,5 +312,14 @@ mod tests {
             parse_fail_on_delta("turns=12.5").unwrap(),
             ("turns".to_owned(), 12.5)
         );
+    }
+
+    #[test]
+    fn parse_positive_days_checks_bounds_and_finiteness() {
+        for bad in ["0", "-1", "NaN", "inf", "36500.1", "abc"] {
+            assert!(parse_positive_days(bad).is_err(), "{bad}");
+        }
+        assert_eq!(parse_positive_days("0.5").unwrap(), 0.5);
+        assert_eq!(parse_positive_days("36500").unwrap(), 36_500.0);
     }
 }
