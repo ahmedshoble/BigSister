@@ -227,6 +227,263 @@ fn pipe_checks() {
 }
 
 #[test]
+fn pipe_checks_guard_only_when_pipefail_is_on_or_the_status_is_read() {
+    for guarded in [
+        "set -o pipefail; cargo test | tail -5",
+        "set -euo pipefail\ncargo test 2>&1 | tail -5",
+        "set -e -o pipefail && pytest -q | grep -v PASSED",
+        "shopt -so pipefail; cargo test | tail",
+        "shopt -s -o pipefail; cargo test | tail",
+        "setopt pipefail; cargo test | tail",
+        "setopt PIPE_FAIL; cargo test | tail",
+        "setopt pipefail extended_glob; cargo test | tail",
+        "cargo test | tail -5; exit ${PIPESTATUS[0]}",
+        "cargo test | tail -5; exit $pipestatus[1]",
+        "cargo test 2>&1 | tail -5 && exit ${PIPESTATUS[0]}",
+        "set -o pipefail; cargo build | tail; cargo test | tail",
+        "(set -o pipefail; cargo test | tail -5)",
+        "{ set -o pipefail; cargo test | tail -5; }",
+        "set -o pipefail; ssh build-box cargo test | tail",
+        "if true; then set -o pipefail; fi; cargo test | tail",
+        "(set -o pipefail; cargo test | tail)",
+    ] {
+        assert!(pipe_check(guarded).guarded, "{guarded}");
+    }
+    for unguarded in [
+        "set +o pipefail; cargo test | tail -5",
+        "set -o pipefail; set +o pipefail; cargo test | tail -5",
+        "shopt -uo pipefail; cargo test | tail",
+        "shopt -s pipefail; cargo test | tail",
+        "unsetopt pipefail; cargo test | tail",
+        "setopt no_pipefail; cargo test | tail",
+        "cargo test | tail -5; set -o pipefail",
+        "cargo test | tail -5; echo pipefail",
+        "echo ${PIPESTATUS[0]}; cargo test | tail -5",
+        "cargo test | tail -5; ls; echo ${PIPESTATUS[0]}",
+        "cargo test | tail -5 | grep -c x; echo ok; echo ${PIPESTATUS[0]}",
+        "cargo build | tail; set -o pipefail; cargo test | tail",
+        "cargo test --features pipefail | tail",
+        "ssh build-box cargo test | tail",
+        "set -o pipefail; ssh build-box 'cargo test | tail'",
+        "set -o pipefail; cargo test",
+        // Words after `--` are positional parameters, and `--foo` is no flag cluster.
+        "set -- -o pipefail; cargo test | tail",
+        "set --foo pipefail; cargo test | tail",
+    ] {
+        assert!(!pipe_check(unguarded).guarded, "{unguarded}");
+    }
+}
+
+#[test]
+fn pipe_checks_follow_pipefail_per_shell() {
+    for guarded in [
+        "set -o pipefail; (true; cargo test | tail -5)",
+        "(set -o pipefail; cargo build | tail -5); set -o pipefail; cargo test | tail",
+        "set -o pipefail; echo \"$(date)\"; cargo test | tail",
+        "set -o pipefail; cargo test | tail -n $(echo 5)",
+        "set -o pipefail; cargo test | tail -n $((2+3))",
+        "set -o pipefail; for ((i=0; i<2; i++)); do cargo test | tail; done",
+    ] {
+        assert!(pipe_check(guarded).guarded, "{guarded}");
+    }
+    // pipefail set in a subshell, a pipeline or the background stays there.
+    for unguarded in [
+        "(set -o pipefail); cargo test | tail -5",
+        "(set -o pipefail; cargo build | tail -5); cargo test | tail",
+        "x=$(set -o pipefail; echo hi); cargo test | tail",
+        "echo $(set -o pipefail); cargo test | tail",
+        "set -o pipefail | cat; cargo test | tail",
+        "set -o pipefail & cargo test | tail",
+        "set -o pipefail; (set +o pipefail; cargo test | tail -5)",
+        // Arithmetic and arrays close no subshell, even across `;`.
+        "(for ((i=0; i<2; i++)); do :; done; set -o pipefail; true); cargo test | tail",
+        "(a=(x y); set -o pipefail; true); cargo test | tail",
+        "(echo $((1+2)); set -o pipefail); cargo test | tail",
+    ] {
+        let c = pipe_check(unguarded);
+        assert!(c.runner && c.piped && !c.guarded, "{unguarded}");
+    }
+}
+
+#[test]
+fn pipe_checks_guard_only_when_the_status_read_hands_it_on() {
+    // The pair from the review: printing the status leaves the shell exiting 0.
+    assert!(!pipe_check(r#"cargo test | tail -5; echo "${PIPESTATUS[0]}""#).guarded);
+    assert!(pipe_check(r#"cargo test | tail -5; exit "${PIPESTATUS[0]}""#).guarded);
+    for guarded in [
+        "cargo test | tail -5; return ${PIPESTATUS[0]}",
+        r#"cargo test | tail -5; [ "${PIPESTATUS[0]}" -eq 0 ] || exit 1"#,
+        "cargo test | tail -5; [[ ${PIPESTATUS[0]} -eq 0 ]] || exit",
+        "cargo test | tail -5; test ${PIPESTATUS[0]} = 0 || return 1",
+        "cargo test | tail -5; [ $pipestatus[1] -eq 0 ] || false",
+        "cargo test | tail -5\nif [ ${PIPESTATUS[0]} -ne 0 ]; then exit 1; fi",
+        "cargo test | tail -5; rc=${PIPESTATUS[0]}; exit $rc",
+        r#"cargo test | tail -5; local rc="${PIPESTATUS[0]}"; echo done; exit "$rc""#,
+        "cargo test | tail -5; rc=${PIPESTATUS[0]}; [ $rc -eq 0 ] || exit $rc",
+        "(true; cargo test | tail -5; exit ${PIPESTATUS[0]})",
+        // As the last command, its status is the command's.
+        "cargo test | tail -5; (exit ${PIPESTATUS[0]})",
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ]",
+    ] {
+        assert!(pipe_check(guarded).guarded, "{guarded}");
+    }
+    for unguarded in [
+        "cargo test | tail -5; echo ${PIPESTATUS[0]}",
+        "cargo test | tail -5; printf '%s\\n' \"${PIPESTATUS[@]}\"",
+        "cargo test | tail -5; rc=${PIPESTATUS[0]}",
+        "cargo test | tail -5; rc=${PIPESTATUS[0]}; echo $rc",
+        "cargo test | tail -5; rc=${PIPESTATUS[0]}; exit 0",
+        "cargo test | tail -5; rc=${PIPESTATUS[0]} make report; exit $rc",
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ]; echo done",
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || exit 0",
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || echo failed",
+        "cargo test | tail -5; exit $?",
+        // Literal text names the array without reading it.
+        "cargo test | tail -5; echo PIPESTATUS",
+        "cargo test | tail -5; echo 'exit ${PIPESTATUS[0]}'",
+        "cargo test | tail -5; exit '${PIPESTATUS[0]}'",
+        r#"cargo test | tail -5; echo "exit code: ${PIPESTATUS[0]}""#,
+        "cargo test | tail -5; exit $PIPESTATUS_SAVED",
+        // A subshell's exit leaves the outer shell running.
+        "cargo test | tail -5; (exit ${PIPESTATUS[0]}); echo done",
+        "(true; cargo test | tail -5; exit ${PIPESTATUS[0]}); echo done",
+        "(true; cargo test | tail -5); exit ${PIPESTATUS[0]}",
+    ] {
+        let c = pipe_check(unguarded);
+        assert!(c.runner && c.piped && !c.guarded, "{unguarded}");
+    }
+}
+
+#[test]
+fn pipe_checks_count_a_status_read_only_when_it_reaches_the_shell() {
+    for guarded in [
+        "cargo test | tail -5; ([ ${PIPESTATUS[0]} -eq 0 ] || exit 1)",
+        "cargo test | tail -5; declare -i rc=${PIPESTATUS[0]}; exit $rc",
+        // A keyword alone on its line runs nothing.
+        "cargo test | tail -5 && {\n  exit ${PIPESTATUS[0]}\n}",
+    ] {
+        assert!(pipe_check(guarded).guarded, "{guarded}");
+    }
+    for unguarded in [
+        // An exit inside a subshell, or in an `if` condition, leaves the shell running.
+        "cargo test | tail -5; ([ ${PIPESTATUS[0]} -eq 0 ] || exit 1); echo done",
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || (exit 1); echo done",
+        "cargo test | tail -5; if (exit ${PIPESTATUS[0]}); then echo ok; fi",
+        "(true; cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || exit 0)",
+        // The read follows another pipeline, or runs only if `tail` fails.
+        "cargo test | tail -5 & exit ${PIPESTATUS[0]}",
+        "cargo test | tail -5 || exit ${PIPESTATUS[0]}",
+        // A later assignment replaces the saved status.
+        r#"cargo test | tail -5; rc=${PIPESTATUS[0]}; rc=0; exit "$rc""#,
+        // A pipeline still open at the end hands nothing on.
+        "cargo test | tail -5 |",
+    ] {
+        let c = pipe_check(unguarded);
+        assert!(c.runner && c.piped && !c.guarded, "{unguarded}");
+    }
+}
+
+// In the comments of the next 2 tests, `bash -c '…'; echo $?` with `false | true` in
+// place of `cargo test | tail -5` (`true | false | true` for `echo y | cargo test |
+// tail -5`) printed the status given, on bash 5.3.
+
+#[test]
+fn pipe_checks_count_return_and_false_only_as_the_last_command() {
+    for guarded in [
+        // 1: the last command's status is the shell's.
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || false",
+        // 2: `return` outside a function fails, and as the last command so does the shell.
+        "cargo test | tail -5; return ${PIPESTATUS[0]}",
+        "cd x; cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || return 1",
+        // 1: `exit` ends the shell wherever it runs.
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || exit 1; echo done",
+        "cargo test | tail -5; exit ${PIPESTATUS[0]}; echo done",
+        "(true; cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ]) || exit 1; echo done",
+    ] {
+        assert!(pipe_check(guarded).guarded, "{guarded}");
+    }
+    for unguarded in [
+        // 0: `false` only sets the status, and the shell carries on past a failed `return`.
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || false; echo done",
+        "cargo test | tail -5; return ${PIPESTATUS[0]}; echo done",
+        "cargo test | tail -5; [ ${PIPESTATUS[0]} -eq 0 ] || return 1; echo done",
+        "cargo test | tail -5\nif [ ${PIPESTATUS[0]} -ne 0 ]; then return 1; fi; echo done",
+    ] {
+        let c = pipe_check(unguarded);
+        assert!(c.runner && c.piped && !c.guarded, "{unguarded}");
+    }
+}
+
+#[test]
+fn pipe_checks_count_only_the_runners_pipestatus() {
+    for guarded in [
+        // 1: bash reads `$PIPESTATUS` as `${PIPESTATUS[0]}`.
+        "cargo test | tail -5; exit $PIPESTATUS",
+        "cargo test | tail -5; exit ${PIPESTATUS}",
+        // 1: the runner is the second stage.
+        "echo y | cargo test | tail -5; exit ${PIPESTATUS[1]}",
+        "echo y | cargo test | tail -5; rc=${PIPESTATUS[1]}; exit $rc",
+        // 1 on zsh 5.9, which counts from 1.
+        "echo y | cargo test | tail -5; exit $pipestatus[2]",
+        "cargo test | tail -5; exit ${pipestatus[1]}",
+    ] {
+        assert!(pipe_check(guarded).guarded, "{guarded}");
+    }
+    for unguarded in [
+        // 0: index 1 is `tail`'s status.
+        "cargo test | tail -5; exit ${PIPESTATUS[1]}",
+        "cargo test | tail -5; rc=${PIPESTATUS[1]}; exit $rc",
+        "cargo test | tail -5; [ ${PIPESTATUS[1]} -eq 0 ] || exit 1",
+        // 0: index 0 is `echo`'s status.
+        "echo y | cargo test | tail -5; exit $PIPESTATUS",
+        "echo y | cargo test | tail -5; exit ${PIPESTATUS[0]}",
+        // 0 on zsh 5.9: `$pipestatus[1]` is `echo`'s status, and `exit` given every
+        // stage's status does not exit.
+        "echo y | cargo test | tail -5; exit $pipestatus[1]",
+        "cargo test | tail -5; exit $pipestatus; echo done",
+        // 1 or 2 whether the runner passed or not: given every stage's status, `exit`
+        // and `[` fail.
+        "cargo test | tail -5; exit ${PIPESTATUS[@]}",
+        r#"cargo test | tail -5; exit "${PIPESTATUS[*]}""#,
+        "cargo test | tail -5; [ ${PIPESTATUS[@]} -eq 0 ] || exit 1",
+        // 2 either way: bash reads `$PIPESTATUS[0]` as `${PIPESTATUS}[0]`, as `1[0]`.
+        "cargo test | tail -5; exit $PIPESTATUS[0]",
+    ] {
+        let c = pipe_check(unguarded);
+        assert!(c.runner && c.piped && !c.guarded, "{unguarded}");
+    }
+}
+
+#[test]
+fn a_status_read_search_stops_once_the_saved_status_is_replaced() {
+    // Each runner's search saves its status in `a` and stops 3 segments later, where
+    // the next runner's status replaces it; the last runner's search sees 1 segment.
+    // Searching on to the end would look at about 1.5 million segments.
+    let runs = 1000;
+    let cmd = "cargo test | tail; a=${PIPESTATUS[0]}; ".repeat(runs);
+    pipes::SCANNED.with(|n| n.set(0));
+    assert!(!pipe_check(&cmd).guarded);
+    assert_eq!(
+        pipes::SCANNED.with(std::cell::Cell::get),
+        4 * (runs - 1) + 1
+    );
+}
+
+#[test]
+fn split_keeps_raw_words_and_marks_background_commands() {
+    let segs = split(r#"echo "a b" 'c'; sleep 1 & make && make test &> log"#);
+    assert_eq!(segs[0].words, ["echo", "a b", "c"]);
+    assert_eq!(segs[0].raw, ["echo", r#""a b""#, "'c'"]);
+    let background: Vec<bool> = segs.iter().map(|s| s.background).collect();
+    assert_eq!(background, [false, true, false, false, false]);
+    let or: Vec<bool> = split("make || echo failed | cat")
+        .iter()
+        .map(|s| s.or)
+        .collect();
+    assert_eq!(or, [true, false, false]);
+}
+
+#[test]
 fn pipe_checks_ignore_quoted_text() {
     assert!(!pipe_check(r#"git commit -m "fix cargo test | tail output""#).runner);
     let local = pipe_check("cargo test -p ssh-config 2>&1 | tail -3");

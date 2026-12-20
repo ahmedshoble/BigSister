@@ -19,7 +19,14 @@ pub use pipes::{
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Segment {
     pub words: Vec<String>,
+    /// Each word as written, quotes kept, so quoted text can be told from what the
+    /// shell expands or runs.
+    pub raw: Vec<String>,
     pub piped: bool,
+    /// Ends with a single `&`, so it runs in the background, in a subshell.
+    pub background: bool,
+    /// Ends with `||`, so the next command runs only if this one fails.
+    pub or: bool,
 }
 
 /// Splits a command at unquoted `|`, `|&`, `||`, `;`, `&`, `&&` and newlines, and
@@ -39,23 +46,37 @@ pub fn split(cmd: &str) -> Vec<Segment> {
     let mut prev = '\0';
     while let Some(c) = chars.next() {
         match (quote, c) {
-            (Some(q), c) if c == q => quote = None,
-            (Some(_), c) => t.word.push(c),
-            (None, '\'' | '"') => quote = Some(c),
+            (Some(q), c) if c == q => {
+                quote = None;
+                t.raw.push(c);
+            }
+            (Some(_), c) => t.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                t.raw.push(c);
+            }
             (None, '#') if t.word.is_empty() => while chars.next_if(|c| *c != '\n').is_some() {},
             (None, '@') if t.word.is_empty() && opens_here_string(&chars) => {
                 let quote = chars.next().unwrap_or('\'');
                 skip_here_string(&mut chars, quote);
             }
-            (None, '&') if prev == '>' || prev == '<' => t.word.push(c),
+            (None, '&') if prev == '>' || prev == '<' => t.push(c),
             (None, '|') => {
                 let pipe = chars.next_if_eq(&'|').is_none();
                 if pipe {
                     chars.next_if_eq(&'&');
                 }
-                t.end_segment(pipe);
+                if let Some(s) = t.end_segment(pipe) {
+                    s.or = !pipe;
+                }
             }
-            (None, ';' | '&') => t.end_segment(false),
+            (None, '&') => {
+                let background = chars.next_if_eq(&'&').is_none() && chars.peek() != Some(&'>');
+                if let Some(s) = t.end_segment(false) {
+                    s.background = background;
+                }
+            }
+            (None, ';') => _ = t.end_segment(false),
             (None, '\n') => {
                 t.end_segment(false);
                 for delimiter in std::mem::take(&mut t.heredocs) {
@@ -63,7 +84,7 @@ pub fn split(cmd: &str) -> Vec<Segment> {
                 }
             }
             (None, c) if c.is_whitespace() => t.end_word(),
-            (None, c) => t.word.push(c),
+            (None, c) => t.push(c),
         }
         prev = c;
     }
@@ -82,13 +103,22 @@ struct Splitter {
     segments: Vec<Segment>,
     words: Vec<String>,
     word: String,
+    raws: Vec<String>,
+    /// The current word as written, quotes kept.
+    raw: String,
     /// Delimiters of heredocs opened on the current line.
     heredocs: Vec<String>,
     delimiter_next: bool,
 }
 
 impl Splitter {
+    fn push(&mut self, c: char) {
+        self.word.push(c);
+        self.raw.push(c);
+    }
+
     fn end_word(&mut self) {
+        let raw = std::mem::take(&mut self.raw);
         if self.word.is_empty() {
             return;
         }
@@ -112,14 +142,24 @@ impl Splitter {
             }
         }
         self.words.push(w);
+        self.raws.push(raw);
     }
 
-    fn end_segment(&mut self, piped: bool) {
+    /// Ends the current segment and returns it, if it has any words.
+    fn end_segment(&mut self, piped: bool) -> Option<&mut Segment> {
         self.end_word();
-        if !self.words.is_empty() {
-            let words = std::mem::take(&mut self.words);
-            self.segments.push(Segment { words, piped });
+        if self.words.is_empty() {
+            return None;
         }
+        let words = std::mem::take(&mut self.words);
+        let raw = std::mem::take(&mut self.raws);
+        self.segments.push(Segment {
+            words,
+            raw,
+            piped,
+            ..Segment::default()
+        });
+        self.segments.last_mut()
     }
 }
 
